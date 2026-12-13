@@ -16,7 +16,7 @@ import ClientsView from './components/ClientsView';
 // import PersonalView from './components/PersonalView';
 import UrgentSalariesPanel from './components/UrgentSalariesPanel';
 import AssistantPanel from './components/AssistantPanel';
-import { today, createFinanceRecord, rolloverMonth, rolloverSalariesMonth, currentYM, extractSalariesFromInvoice, getNextMonthDate, nextYM, hasMonthlyInstallment, isInvoiceOverdue, localDateStr, normalizeBillCategory, billPaymentLogsToTotals, migrateBillPaymentsToLogs } from './utils/helpers';
+import { today, createFinanceRecord, rolloverMonth, rolloverSalariesMonth, currentYM, extractSalariesFromInvoice, getNextMonthDate, nextYM, hasMonthlyInstallment, isInvoiceOverdue, localDateStr, normalizeBillCategory, billPaymentLogsToTotals, migrateBillPaymentsToLogs, applyBillPaymentEdits } from './utils/helpers';
 import { fetchAllData, upsertClient, deleteClient, upsertInvoice, deleteInvoice, upsertFinance, deleteFinance, upsertSalaries, deleteSalary, updateSetting, upsertEmployee, deleteEmployee, saveMiscBills, saveExpenses, savePersonalPayments, saveBillPaymentLogs, getSession, onAuthChange, signOut } from './api';
 // Using PNG logo from public/logo_2.png
 
@@ -64,6 +64,7 @@ export default function App() {
   // propagate because logs are keyed by bill.id (they never store the name).
   const [billPaymentLogs, setBillPaymentLogs] = useState({});
   const [billLogsFocus, setBillLogsFocus] = useState(null); // bill id to expand in Bill Logs
+  const [billLogsSearch, setBillLogsSearch] = useState(''); // name to filter Logs by (from a name's Logs link)
   // eslint-disable-next-line no-unused-vars
   const [personal, setPersonal] = useState({ allahPaid: 0, savedAmount: 0 });
   const [nextNum, setNextNum] = useState(4001);
@@ -434,34 +435,56 @@ export default function App() {
   // The log is keyed by bill id (so a rename never loses history) and keeps a
   // snapshot of the bill's name and total at the time of payment, so Bill Logs
   // can show the balance left after each payment even if the bill changes later.
-  const handleAddBillPayment = useCallback((month, billId, amount, date, kind, note = '', snapshot = {}) => {
-    const entry = {
-      id: `log-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-      amount: Number(amount) || 0,
-      date: date || localDateStr(new Date()),
-      kind: kind || 'partial',
-      note: note || '',
-      ...(snapshot.billTotal != null ? { billTotal: Number(snapshot.billTotal) || 0 } : {}),
-      ...(snapshot.billName ? { billName: snapshot.billName } : {}),
-      recordedAt: new Date().toISOString(),
-    };
-    const monthLogs = { ...(billPaymentLogs[month] || {}) };
-    monthLogs[billId] = [...(monthLogs[billId] || []), entry];
-    saveBillPaymentLogsState({ ...billPaymentLogs, [month]: monthLogs });
-    showToast(`Payment of AED ${entry.amount.toLocaleString()} recorded`);
+  // Record payments: appends one log entry per payment. Several at once (paying
+  // a name across its bills) are saved in one write so none overwrites another.
+  // Each log is keyed by bill id (a rename never loses history) and snapshots the
+  // bill's name and total, so Logs can show the balance left after each payment.
+  const handleAddBillPayments = useCallback((month, payments) => {
+    const next = { ...billPaymentLogs, [month]: { ...(billPaymentLogs[month] || {}) } };
+    let sum = 0;
+    payments.forEach((p, i) => {
+      const entry = {
+        id: `log-${Date.now()}-${i}-${Math.random().toString(36).substr(2, 5)}`,
+        amount: Number(p.amount) || 0,
+        date: p.date || localDateStr(new Date()),
+        kind: p.kind || 'partial',
+        note: p.note || '',
+        ...(p.billTotal != null ? { billTotal: Number(p.billTotal) || 0 } : {}),
+        ...(p.billName ? { billName: p.billName } : {}),
+        recordedAt: new Date().toISOString(),
+      };
+      sum += entry.amount;
+      next[month][p.billId] = [...(next[month][p.billId] || []), entry];
+    });
+    if (!payments.length) return;
+    saveBillPaymentLogsState(next);
+    showToast(payments.length > 1
+      ? `${payments.length} payments of AED ${sum.toLocaleString()} recorded`
+      : `Payment of AED ${sum.toLocaleString()} recorded`);
   }, [billPaymentLogs, saveBillPaymentLogsState, showToast]);
 
-  // Undo removes ONLY the last payment log for that bill/month — earlier
-  // partial payments stay in the history.
-  const handleUndoLastBillPayment = useCallback((month, billId) => {
-    const entries = [...((billPaymentLogs[month] || {})[billId] || [])];
-    if (!entries.length) return;
-    entries.pop();
+  const handleAddBillPayment = useCallback((month, billId, amount, date, kind, note = '', snapshot = {}) => {
+    handleAddBillPayments(month, [{ billId, amount, date, kind, note, ...snapshot }]);
+  }, [handleAddBillPayments]);
+
+  // Mark a bill unpaid for a month: removes all of that month's payments for it.
+  const handleMarkBillUnpaid = useCallback((month, billId) => {
     const monthLogs = { ...(billPaymentLogs[month] || {}) };
-    if (entries.length) monthLogs[billId] = entries;
-    else delete monthLogs[billId];
-    saveBillPaymentLogsState({ ...billPaymentLogs, [month]: monthLogs });
-    showToast('Last payment undone');
+    if (!(monthLogs[billId] || []).length) return;
+    delete monthLogs[billId];
+    const next = { ...billPaymentLogs };
+    if (Object.keys(monthLogs).length) next[month] = monthLogs; else delete next[month];
+    saveBillPaymentLogsState(next);
+    showToast('Marked unpaid', 'error');
+  }, [billPaymentLogs, saveBillPaymentLogsState, showToast]);
+
+  // Save edited payments for one bill in one write. Each edit is
+  // { id, amount, date, note } or { id, removed: true }. A payment whose new
+  // date falls in another month moves to that month's logs.
+  const handleSaveBillPayments = useCallback((month, billId, edits, billTotal) => {
+    const { logs: next, movedTo } = applyBillPaymentEdits(billPaymentLogs, month, billId, edits, billTotal);
+    saveBillPaymentLogsState(next);
+    showToast(movedTo.length ? `Payments saved · moved to ${movedTo.join(', ')}` : 'Payments saved');
   }, [billPaymentLogs, saveBillPaymentLogsState, showToast]);
 
   // Delete one specific log entry (from Bill Logs).
@@ -1016,6 +1039,7 @@ export default function App() {
                     key={n.id}
                     onClick={() => {
                       setView(n.id);
+                      if (n.id === VIEWS.BILL_LOGS) { setBillLogsSearch(''); setBillLogsFocus(null); }
                       setEditInv(null);
                       setDraftInv(null);
                       setMobileNav(false);
@@ -1198,11 +1222,14 @@ export default function App() {
                 const updated = bills.map(b => b.id === id ? { ...b, ...patch } : b);
                 saveBills(updated);
               }}
+              onUpdateMany={(patches) => saveBills(bills.map(b => (patches[b.id] ? { ...b, ...patches[b.id] } : b)))}
               onDelete={handleDeleteBill}
               onReorder={(updatedBills) => saveBills(updatedBills)}
               onAddPayment={handleAddBillPayment}
-              onUndoLastPayment={handleUndoLastBillPayment}
-              onViewLogs={(billId) => { setBillLogsFocus(billId || null); setView(VIEWS.BILL_LOGS); }}
+              onAddPayments={handleAddBillPayments}
+              onMarkUnpaid={handleMarkBillUnpaid}
+              onSavePayments={handleSaveBillPayments}
+              onViewLogs={(billId, search) => { setBillLogsFocus(billId || null); setBillLogsSearch(search || ''); setView(VIEWS.BILL_LOGS); }}
             />
           )}
 
@@ -1211,6 +1238,7 @@ export default function App() {
               bills={bills}
               billPaymentLogs={billPaymentLogs}
               focusBillId={billLogsFocus}
+              initialSearch={billLogsSearch}
               onFocusBillChange={setBillLogsFocus}
               onDeleteLog={handleDeleteBillPaymentLog}
               onBack={() => setView(VIEWS.BILLS)}

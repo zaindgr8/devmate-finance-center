@@ -4,7 +4,7 @@ import RecurIcon from './RecurIcon';
 import {
   currentYM, fmtMonth, fmtDate, billsForMonth, downloadCSV, localDateStr,
   BILL_CATEGORIES, BILL_GROUPS, normalizeBillCategory, billCategoryLabel,
-  billPaidFromLogs, billLogsFor,
+  billPaidFromLogs, billLogsFor, billAccount, sameText,
 } from '../utils/helpers';
 
 // Accounts (formerly Payments) — one list of bills for the selected month.
@@ -28,7 +28,9 @@ const SORTS = [
   { id: 'desc', label: 'Amount ↓' },
 ];
 
-const EMPTY_FORM = { name: '', amount: '', type: 'monthly', category: 'Personal', month: currentYM() };
+// account = the name (person/account) a bill sits under; name = what the bill is for
+const EMPTY_FORM = { account: '', name: '', amount: '', type: 'monthly', category: 'Personal', month: currentYM() };
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 // Anything that isn't one-time recurs monthly (old custom sections included)
 const isOneTime = (b) => b.type === 'one-time';
 const money = (n) => `AED ${(Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -94,9 +96,13 @@ export default function BillsView({
   billPaymentLogs = {},
   onAdd,
   onUpdate,
+  onUpdateMany,
   onDelete,
   onReorder,
   onAddPayment,
+  onAddPayments,
+  onMarkUnpaid,
+  onSavePayments,
   onViewLogs,
 }) {
   const [filterMonth, setFilterMonth] = useState(currentYM());
@@ -109,14 +115,29 @@ export default function BillsView({
   const [addForm, setAddForm] = useState(EMPTY_FORM);
   const [editingBillId, setEditingBillId] = useState(null);
   const [editForm, setEditForm] = useState(EMPTY_FORM);
+  // Shown when an edit moves a bill out of the month on screen
+  const [movedNotice, setMovedNotice] = useState(null);
   const [payingBillId, setPayingBillId] = useState(null);
   const [payForm, setPayForm] = useState({ amount: '', date: localDateStr(new Date()), note: '' });
+  // Edit payments panel: this month's payments for one bill, editable
+  const [editPaysBillId, setEditPaysBillId] = useState(null);
+  const [payEdits, setPayEdits] = useState([]);
   // Inline edit of a bill's Total (double-click the amount)
   const [totalEditId, setTotalEditId] = useState(null);
   const [totalDraft, setTotalDraft] = useState('');
   const cancelTotalRef = useRef(false);
+  // Names (accounts) holding several bills
+  const [collapsedNames, setCollapsedNames] = usePref('bills_collapsed_names', []);
+  const [addingFor, setAddingFor] = useState(null); // name key: inline "add bill under this name"
+  const [groupPaying, setGroupPaying] = useState(null); // name key: paying a name across its bills
   const [dragBillId, setDragBillId] = useState(null);
   const [dragOverBillId, setDragOverBillId] = useState(null);
+  // Where the dragged bill would land: 'before' / 'after' (reorder) or
+  // 'nest' (put it under the target's name). Target may be a bill id or a name.
+  const [dropMode, setDropMode] = useState(null);
+  const [dropName, setDropName] = useState(null);
+  const [nestNotice, setNestNotice] = useState(null); // { label, name, prev: { billId: previous account } }
+  const [dragGroupKey, setDragGroupKey] = useState(null); // dragging a whole name and its bills
 
   const isCurrentMonth = filterMonth === currentYM();
 
@@ -157,8 +178,27 @@ export default function BillsView({
       : normalOrder;
   const sorted = [...filteredBills].sort(sorter);
   const isSettled = (b) => (Number(b.amount) || 0) > 0 && paidFor(b.id) >= (Number(b.amount) || 0);
-  const toPay = sorted.filter(b => !isSettled(b));
   const settled = sorted.filter(isSettled);
+
+  // Group bills under their name, in list order. A name whose only bill is
+  // named the same is shown as a plain row, exactly as before.
+  const nameKey = (b) => billAccount(b).toLowerCase();
+  const groups = [];
+  sorted.forEach(b => {
+    const key = nameKey(b);
+    let g = groups.find(x => x.key === key);
+    if (!g) { g = { key, name: billAccount(b), items: [] }; groups.push(g); }
+    g.items.push(b);
+  });
+  if (sortBy !== 'normal') {
+    const gTotal = (g) => g.items.reduce((x, b) => x + (Number(b.amount) || 0), 0);
+    groups.sort((a, b) => (sortBy === 'asc' ? gTotal(a) - gTotal(b) : gTotal(b) - gTotal(a)));
+  }
+  const isPlain = (g) => g.items.length === 1 && sameText(g.items[0].name, g.name);
+  const groupSettled = (g) => g.items.every(isSettled);
+  const toPayGroups = groups.filter(g => !groupSettled(g));
+  const settledGroups = groups.filter(groupSettled);
+  const knownNames = [...new Set(bills.map(billAccount).filter(Boolean))].sort((a, b) => a.localeCompare(b));
 
   // Summary (follows the filters)
   const total = filteredBills.reduce((s, b) => s + (Number(b.amount) || 0), 0);
@@ -167,30 +207,45 @@ export default function BillsView({
   const pct = total > 0 ? Math.round((paid / total) * 100) : 0;
 
   const exportCSV = () => {
-    const rows = [['Bill', 'Type', 'Category', 'Total (AED)', 'Paid (AED)', 'Pending (AED)', 'Payments']];
+    const rows = [['Name', 'Bill', 'Type', 'Category', 'Total (AED)', 'Paid (AED)', 'Pending (AED)', 'Payments']];
     sorted.forEach(b => {
       const t = Number(b.amount) || 0;
       const p = paidFor(b.id);
-      rows.push([b.name, isOneTime(b) ? 'One-time' : 'Monthly', billCategoryLabel(normalizeBillCategory(b.category)), t, p, Math.max(0, t - p), logCountFor(b.id)]);
+      rows.push([billAccount(b), b.name, isOneTime(b) ? 'One-time' : 'Monthly', billCategoryLabel(normalizeBillCategory(b.category)), t, p, Math.max(0, t - p), logCountFor(b.id)]);
     });
     downloadCSV(`bills-${filterMonth}.csv`, rows);
   };
 
   /* ── add / edit ── */
   const validate = (form) => {
-    if (!form.name.trim()) { alert('Bill name is required.'); return false; }
+    if (!form.account.trim()) { alert('Name is required.'); return false; }
     if (!form.amount || Number(form.amount) <= 0) { alert('Please enter a valid amount.'); return false; }
     return true;
   };
   const toPayload = (form) => {
     const { paidAmount: _p, ...rest } = form;
-    return { ...rest, name: form.name.trim(), amount: Number(form.amount), category: normalizeBillCategory(form.category) };
+    const account = form.account.trim();
+    // "For" is optional: without it the bill is simply named after the person
+    return { ...rest, account, name: form.name.trim() || account, amount: Number(form.amount), category: normalizeBillCategory(form.category) };
   };
 
   const openAdd = () => {
-    setEditingBillId(null); setPayingBillId(null);
+    setEditingBillId(null); setPayingBillId(null); setAddingFor(null); setGroupPaying(null); setEditPaysBillId(null);
     setAddForm({ ...EMPTY_FORM, month: filterMonth, category: groupFilter !== 'All' ? groupFilter : 'Personal', type: typeFilter === 'one-time' ? 'one-time' : 'monthly' });
     setShowAddForm(true);
+  };
+  // Add another bill under an existing name, inline under that name
+  const openAddFor = (name, likeBill) => {
+    setEditingBillId(null); setPayingBillId(null); setShowAddForm(false); setGroupPaying(null); setEditPaysBillId(null);
+    setAddForm({
+      ...EMPTY_FORM,
+      account: name,
+      month: filterMonth,
+      category: likeBill ? normalizeBillCategory(likeBill.category) : 'Personal',
+      type: 'one-time',
+    });
+    setAddingFor(name.toLowerCase());
+    setCollapsedNames(collapsedNames.filter(k => k !== name.toLowerCase()));
   };
   const saveAdd = () => {
     if (!validate(addForm)) return;
@@ -202,18 +257,29 @@ export default function BillsView({
       createdAt: new Date().toISOString(),
     });
     setShowAddForm(false);
+    setAddingFor(null);
   };
 
   const openEdit = (bill) => {
-    setPayingBillId(null); setShowAddForm(false);
-    setEditForm({ name: bill.name, amount: bill.amount, type: isOneTime(bill) ? 'one-time' : 'monthly', category: normalizeBillCategory(bill.category), month: bill.month || currentYM() });
+    setPayingBillId(null); setShowAddForm(false); setEditPaysBillId(null);
+    // A monthly bill may carry a stale `month` from when it was created; never
+    // let that leak into the form, or switching it to One-time would silently
+    // move it to that old month and it would vanish from the month on screen.
+    setAddingFor(null); setGroupPaying(null);
+    const account = billAccount(bill);
+    setEditForm({ account, name: sameText(bill.name, account) ? '' : bill.name, amount: bill.amount, type: isOneTime(bill) ? 'one-time' : 'monthly', category: normalizeBillCategory(bill.category), month: isOneTime(bill) && bill.month ? bill.month : filterMonth });
     setEditingBillId(bill.id);
   };
   const saveEdit = () => {
     if (!validate(editForm)) return;
+    const payload = toPayload(editForm);
+    const bill = bills.find(b => b.id === editingBillId);
     // Same id, so every payment log stays attached after a rename
-    onUpdate(editingBillId, toPayload(editForm));
+    onUpdate(editingBillId, payload);
     setEditingBillId(null);
+    if (bill && !billsForMonth([{ ...bill, ...payload }], filterMonth).length) {
+      setMovedNotice({ name: payload.name, month: payload.month });
+    }
   };
 
   const startTotalEdit = (bill) => {
@@ -232,10 +298,54 @@ export default function BillsView({
     if (next !== (Number(bill.amount) || 0)) onUpdate(bill.id, { amount: Math.round(next * 100) / 100 });
   };
 
+  /* ── edit payments / mark unpaid ── */
+  const closePanels = () => { setEditingBillId(null); setPayingBillId(null); setEditPaysBillId(null); setShowAddForm(false); };
+  const openEditPayments = (bill) => {
+    closePanels();
+    const list = [...billLogsFor(billPaymentLogs, filterMonth, bill.id)]
+      .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.recordedAt || '').localeCompare(b.recordedAt || ''));
+    setPayEdits(list.map(e => ({ id: e.id, amount: String(e.amount ?? ''), date: e.date || `${filterMonth}-01`, note: e.note || '', removed: false, orig: e })));
+    setEditPaysBillId(bill.id);
+  };
+  const setPayEdit = (id, patch) => setPayEdits(list => list.map(e => (e.id === id ? { ...e, ...patch } : e)));
+  const saveEditPayments = (bill) => {
+    const total = Number(bill.amount) || 0;
+    const live = payEdits.filter(e => !e.removed);
+    for (const e of live) {
+      if (!(Number(e.amount) > 0)) return alert('Each payment needs an amount greater than 0. Remove it instead if it should not count.');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(e.date || '')) return alert('Each payment needs a date.');
+    }
+    // No month may end up paid beyond the bill total
+    const editedIds = new Set(payEdits.map(e => e.id));
+    const months = new Set(live.map(e => e.date.slice(0, 7)));
+    for (const m of months) {
+      const others = billLogsFor(billPaymentLogs, m, bill.id).filter(x => !editedIds.has(x.id));
+      const sum = others.reduce((x, y) => x + (Number(y.amount) || 0), 0)
+        + live.filter(e => e.date.slice(0, 7) === m).reduce((x, y) => x + Number(y.amount), 0);
+      if (sum > total + 0.001) return alert(`Payments for ${fmtMonth(m)} would add up to ${money(sum)}, more than the ${money(total)} total.`);
+    }
+    const outside = [...months].filter(m => m !== filterMonth && !billsForMonth([bill], m).length);
+    if (outside.length && !window.confirm(`"${bill.name}" isn't listed in ${outside.map(fmtMonth).join(', ')} on Accounts, so a payment moved there will only show in Logs. Continue?`)) return;
+    const changes = payEdits
+      .filter(e => e.removed || Number(e.amount) !== Number(e.orig.amount) || e.date !== e.orig.date || e.note !== (e.orig.note || ''))
+      .map(e => (e.removed ? { id: e.id, removed: true } : { id: e.id, amount: Number(e.amount), date: e.date, note: e.note.trim() }));
+    if (changes.length) onSavePayments(filterMonth, bill.id, changes, total);
+    setEditPaysBillId(null);
+  };
+  const markUnpaid = (bill) => {
+    const logs = billLogsFor(billPaymentLogs, filterMonth, bill.id);
+    const sum = logs.reduce((x, y) => x + (Number(y.amount) || 0), 0);
+    if (!logs.length) return;
+    if (window.confirm(`Mark "${bill.name}" unpaid for ${fmtMonth(filterMonth)}?\n\nThis removes its ${logs.length} payment${logs.length === 1 ? '' : 's'} (${money(sum)}) for that month from Logs.`)) {
+      onMarkUnpaid(filterMonth, bill.id);
+      if (editPaysBillId === bill.id) setEditPaysBillId(null);
+    }
+  };
+
   /* ── payments ── */
   // Partial: any amount up to what's pending, with a date and note
   const openPartial = (bill) => {
-    setEditingBillId(null); setShowAddForm(false);
+    setEditingBillId(null); setShowAddForm(false); setEditPaysBillId(null);
     setPayForm({ amount: '', date: localDateStr(new Date()), note: '' });
     setPayingBillId(bill.id);
   };
@@ -261,30 +371,146 @@ export default function BillsView({
     setPayingBillId(null);
   };
 
-  /* ── drag to reorder (normal order only) ── */
-  const canDrag = isCurrentMonth && sortBy === 'normal';
+  /* ── paying a name across its bills ── */
+  // Oldest bill first (your list order), each part logged on that bill
+  const pendingOf = (g) => [...g.items].filter(b => !isSettled(b)).sort(normalOrder);
+  const allocate = (g, amount) => {
+    let left = round2(amount);
+    const parts = [];
+    pendingOf(g).forEach(b => {
+      if (left <= 0) return;
+      const due = round2(Math.max(0, (Number(b.amount) || 0) - paidFor(b.id)));
+      if (due <= 0) return;
+      const pay = round2(Math.min(due, left));
+      left = round2(left - pay);
+      parts.push({ bill: b, amount: pay, kind: pay >= due ? 'full' : 'partial' });
+    });
+    return parts;
+  };
+  const toPayments = (parts, date, note) => parts.map(x => ({
+    billId: x.bill.id, amount: x.amount, date, kind: x.kind, note,
+    billTotal: Number(x.bill.amount) || 0, billName: x.bill.name,
+  }));
+  const groupDue = (g) => round2(g.items.reduce((x, b) => x + Math.max(0, (Number(b.amount) || 0) - paidFor(b.id)), 0));
+  const openGroupPay = (g) => {
+    setEditingBillId(null); setPayingBillId(null); setShowAddForm(false); setAddingFor(null); setEditPaysBillId(null);
+    setPayForm({ amount: '', date: localDateStr(new Date()), note: '' });
+    setGroupPaying(g.key);
+  };
+  const payGroupFull = (g) => {
+    const parts = allocate(g, groupDue(g));
+    if (parts.length) onAddPayments(filterMonth, toPayments(parts, localDateStr(new Date()), ''));
+    if (groupPaying === g.key) setGroupPaying(null);
+  };
+  const saveGroupPay = (g) => {
+    const amount = Number(payForm.amount) || 0;
+    const due = groupDue(g);
+    if (amount <= 0) return alert('Enter an amount greater than 0.');
+    if (amount > due + 0.001) return alert(`Only ${money(due)} is still pending for ${g.name}.`);
+    onAddPayments(filterMonth, toPayments(allocate(g, amount), payForm.date || localDateStr(new Date()), payForm.note.trim()));
+    setGroupPaying(null);
+  };
+  const renameName = (g) => {
+    const next = (window.prompt(`Rename "${g.name}" to:`, g.name) || '').trim();
+    if (!next || next === g.name) return;
+    const patches = {};
+    bills.filter(b => nameKey(b) === g.key).forEach(b => {
+      patches[b.id] = { account: next, ...(sameText(b.name, g.name) ? { name: next } : {}) };
+    });
+    onUpdateMany(patches);
+  };
+  const toggleName = (key) => setCollapsedNames(collapsedNames.includes(key) ? collapsedNames.filter(k => k !== key) : [...collapsedNames, key]);
+
+  /* ── drag: reorder (row edges, normal order) or nest (row middle) ── */
+  const canDrag = isCurrentMonth && sortBy === 'normal'; // reordering
+  const canNest = isCurrentMonth;                         // putting a bill under a name
+  const resetDrag = () => { setDragBillId(null); setDragGroupKey(null); setDragOverBillId(null); setDropMode(null); setDropName(null); };
+  // What is being dragged: one bill, or every bill under a name
+  const draggedItems = () => (dragGroupKey
+    ? bills.filter(b => nameKey(b) === dragGroupKey)
+    : bills.filter(b => b.id === dragBillId));
+  const draggedKey = () => dragGroupKey || (bills.find(b => b.id === dragBillId) ? nameKey(bills.find(b => b.id === dragBillId)) : null);
+
+  // Over a bill row or a name row. The middle half nests (puts the dragged
+  // bill(s) under the target's name); the top/bottom quarters reorder.
+  const dragOverTarget = (e, targetId, targetKey, targetName) => {
+    const items = draggedItems();
+    if (!items.length || items.some(b => b.id === targetId)) return;
+    const r = e.currentTarget.getBoundingClientRect();
+    const rel = (e.clientY - r.top) / r.height;
+    const sameName = draggedKey() === targetKey;
+    let mode = null;
+    if (dragGroupKey) {
+      // A whole name only moves: it never merges into another name
+      if (canDrag && !sameName) mode = rel < 0.5 ? 'before' : 'after';
+    } else if (!sameName && canNest && rel > 0.25 && rel < 0.75) mode = 'nest';
+    else if (canDrag) mode = rel < 0.5 ? 'before' : 'after';
+    else if (!sameName && canNest) mode = 'nest';
+    if (!mode) return;
+    e.preventDefault();
+    setDragOverBillId(targetId); setDropMode(mode); setDropName(targetName);
+  };
+  const dragOverRow = (e, bill) => dragOverTarget(e, bill.id, nameKey(bill), billAccount(bill));
+  const dragOverName = (e, g) => dragOverTarget(e, `name:${g.key}`, g.key, g.name);
+
+  // Put bills under a name. They keep their own names ("Car Payment"); only
+  // the name they sit under changes, so payments and logs are untouched.
+  const nestUnder = (items, name, label) => {
+    const prev = {};
+    const patches = {};
+    items.forEach(b => { prev[b.id] = b.account; patches[b.id] = { account: name }; });
+    onUpdateMany(patches);
+    setCollapsedNames(collapsedNames.filter(k => k !== name.toLowerCase()));
+    setNestNotice({ label, name, prev });
+  };
+  const moveOut = (bill) => {
+    onUpdate(bill.id, { account: bill.name });
+    setNestNotice({ label: `“${bill.name}”`, name: null, prev: { [bill.id]: bill.account } });
+  };
+  const undoNest = () => {
+    if (!nestNotice) return;
+    const patches = {};
+    Object.entries(nestNotice.prev).forEach(([id, account]) => { patches[id] = { account: account || undefined }; });
+    onUpdateMany(patches);
+    setNestNotice(null);
+  };
+
   const handleDrop = (e) => {
     e.preventDefault();
-    if (dragBillId && dragOverBillId && dragBillId !== dragOverBillId) {
+    const items = draggedItems();
+    if (items.length && !dragGroupKey && dropMode === 'nest' && dropName) {
+      nestUnder(items, dropName, `“${items[0].name}”`);
+    } else if (items.length && (dropMode === 'before' || dropMode === 'after') && dragOverBillId) {
+      // Reorder: the dragged bill, or a whole name's bills as one block
       const all = [...bills].sort(normalOrder);
-      const from = all.findIndex(b => b.id === dragBillId);
-      const to = all.findIndex(b => b.id === dragOverBillId);
-      if (from !== -1 && to !== -1) {
-        const [moved] = all.splice(from, 1);
-        all.splice(to, 0, moved);
-        const orderOf = new Map(all.map((b, i) => [b.id, i]));
+      const ids = new Set(items.map(b => b.id));
+      const moving = all.filter(b => ids.has(b.id));
+      const rest = all.filter(b => !ids.has(b.id));
+      const targetIds = dragOverBillId.startsWith('name:')
+        ? rest.filter(b => nameKey(b) === dragOverBillId.slice(5)).map(b => b.id)
+        : [dragOverBillId];
+      const idxs = targetIds.map(id => rest.findIndex(b => b.id === id)).filter(i => i !== -1);
+      if (idxs.length) {
+        const at = dropMode === 'before' ? Math.min(...idxs) : Math.max(...idxs) + 1;
+        rest.splice(at, 0, ...moving);
+        const orderOf = new Map(rest.map((b, i) => [b.id, i]));
         onReorder(bills.map(b => ({ ...b, order: orderOf.get(b.id) })));
       }
     }
-    setDragBillId(null); setDragOverBillId(null);
+    resetDrag();
   };
 
   /* ── pieces ── */
-  const formFields = (form, setForm) => (
+  const formFields = (form, setForm, focusFor = false) => (
     <div className="pay-fields">
       <div>
         <div className="field-label">Name *</div>
-        <input className="form-input" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="e.g. House rent, Gulraiz loan" autoFocus />
+        <input className="form-input" list="bill-names" value={form.account} onChange={e => setForm({ ...form, account: e.target.value })} placeholder="Person or account, e.g. Mobeen B" autoFocus={!focusFor} />
+        <datalist id="bill-names">{knownNames.map(n => <option key={n} value={n} />)}</datalist>
+      </div>
+      <div>
+        <div className="field-label">For</div>
+        <input className="form-input" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="Optional, e.g. Laptop loan" autoFocus={!!focusFor} />
       </div>
       <div>
         <div className="field-label">Amount (AED) *</div>
@@ -292,7 +518,7 @@ export default function BillsView({
       </div>
       <div>
         <div className="field-label">Type</div>
-        <select className="form-select" value={form.type} onChange={e => setForm({ ...form, type: e.target.value })}>
+        <select className="form-select" value={form.type} onChange={e => setForm({ ...form, type: e.target.value, ...(e.target.value === 'one-time' && form.type !== 'one-time' ? { month: filterMonth } : {}) })}>
           <option value="monthly">Monthly</option>
           <option value="one-time">One-time</option>
         </select>
@@ -312,7 +538,8 @@ export default function BillsView({
     </div>
   );
 
-  const renderRow = (bill) => {
+  const renderRow = (bill, nested = false) => {
+    const rowDrag = canNest; // any bill can be dragged: to reorder or to put under another name
     const t = Number(bill.amount) || 0;
     const p = paidFor(bill.id);
     const due = Math.max(0, t - p);
@@ -328,18 +555,21 @@ export default function BillsView({
         <div
           className={[
             'bill-row',
+            nested && 'nested',
             done && 'settled',
-            (editing || paying) && 'open',
-            dragOverBillId === bill.id && dragBillId !== bill.id && 'drop-target',
-            dragBillId === bill.id && 'dragging',
+            (editing || paying || editPaysBillId === bill.id) && 'open',
+            dragOverBillId === bill.id && dragBillId !== bill.id && `drop-${dropMode}`,
+            (dragBillId === bill.id || (dragGroupKey && nameKey(bill) === dragGroupKey)) && 'dragging',
           ].filter(Boolean).join(' ')}
-          draggable={canDrag}
-          onDragStart={e => { setDragBillId(bill.id); e.dataTransfer.effectAllowed = 'move'; }}
-          onDragOver={e => { if (!canDrag) return; e.preventDefault(); if (bill.id !== dragBillId) setDragOverBillId(bill.id); }}
+          draggable={rowDrag}
+          onDragStart={e => { e.stopPropagation(); setDragBillId(bill.id); setDragGroupKey(null); e.dataTransfer.effectAllowed = 'move'; }}
+          onDragOver={e => dragOverRow(e, bill)}
+          onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget) && dragOverBillId === bill.id) { setDragOverBillId(null); setDropMode(null); } }}
           onDrop={handleDrop}
-          onDragEnd={() => { setDragBillId(null); setDragOverBillId(null); }}
+          onDragEnd={resetDrag}
+          data-drop-label={dragOverBillId === bill.id && dropMode === 'nest' ? `Put under ${dropName}` : undefined}
         >
-          <div className={`drag-handle${canDrag ? '' : ' off'}`} title="Drag to reorder">⠿</div>
+          <div className={`drag-handle${rowDrag ? '' : ' off'}`} title="Drag to reorder, or onto another bill to put it under that name">⠿</div>
 
           <div style={{ minWidth: 0 }}>
             <div className="bill-name" title={bill.name}>{bill.name}{!isOneTime(bill) && <RecurIcon />}</div>
@@ -387,7 +617,7 @@ export default function BillsView({
 
           <div className="bill-actions">
             {done ? (
-              <span className="paid-badge">✓ Paid</span>
+              <button className="paid-badge as-btn" onClick={() => (editPaysBillId === bill.id ? setEditPaysBillId(null) : openEditPayments(bill))} title="Edit or undo this payment" aria-expanded={editPaysBillId === bill.id}>✓ Paid</button>
             ) : isCurrentMonth ? (
               <>
                 <button className="pay-btn" onClick={() => payFull(bill)} title={`Record ${money(due)} paid today`}>Pay full</button>
@@ -396,10 +626,13 @@ export default function BillsView({
             ) : (
               <span className="paid-badge" style={{ color: 'var(--text-light)', background: 'var(--border-light)' }}>{p > 0 ? 'Partial' : 'Unpaid'}</span>
             )}
-            {isCurrentMonth && (
-              <RowMenu items={[
-                { label: 'Edit bill', onClick: () => openEdit(bill) },
-                {
+            <RowMenu items={[
+                isCurrentMonth && { label: 'Edit bill', onClick: () => openEdit(bill) },
+                isCurrentMonth && !nested && { label: 'Add bill under this name', onClick: () => openAddFor(billAccount(bill), bill) },
+                isCurrentMonth && nested && { label: `Move out of ${billAccount(bill)}`, onClick: () => moveOut(bill) },
+                logs > 0 && { label: 'Edit payments', onClick: () => openEditPayments(bill) },
+                p > 0 && { label: 'Mark unpaid', onClick: () => markUnpaid(bill) },
+                isCurrentMonth && {
                   label: 'Category',
                   hint: billCategoryLabel(normalizeBillCategory(bill.category)),
                   submenu: BILL_CATEGORIES.map(c => ({
@@ -408,9 +641,8 @@ export default function BillsView({
                     onClick: () => { if (normalizeBillCategory(bill.category) !== c) onUpdate(bill.id, { category: c }); },
                   })),
                 },
-                { label: 'Delete bill', danger: true, onClick: () => { if (window.confirm(`Delete "${bill.name}"? Its payment logs will be removed too.`)) onDelete(bill.id); } },
+                isCurrentMonth && { label: 'Delete bill', danger: true, onClick: () => { if (window.confirm(`Delete "${bill.name}"? Its payment logs will be removed too.`)) onDelete(bill.id); } },
               ]} />
-            )}
           </div>
 
           {t > 0 && <div className="bill-bar" aria-hidden="true"><span style={{ width: `${rowPct}%` }} /></div>}
@@ -449,6 +681,33 @@ export default function BillsView({
           </div>
         )}
 
+        {editPaysBillId === bill.id && (
+          <div className="row-panel">
+            <div className="row-panel-title">Payments · {bill.name} · {fmtMonth(filterMonth)}</div>
+            <div className="row-panel-sub">Change a date to move a payment to another month, fix an amount, or remove a payment. Total {money(t)}.</div>
+            <div className="pay-edit-list">
+              {payEdits.map(e => (
+                <div key={e.id} className={`pay-edit-row${e.removed ? ' removed' : ''}`}>
+                  <input className="form-input" type="date" value={e.date} disabled={e.removed} aria-label="Date paid" onChange={ev => setPayEdit(e.id, { date: ev.target.value })} />
+                  <input className="form-input" type="number" min="0" step="any" value={e.amount} disabled={e.removed} aria-label="Amount paid (AED)" onChange={ev => setPayEdit(e.id, { amount: ev.target.value })} />
+                  <input className="form-input" value={e.note} disabled={e.removed} placeholder="Note" aria-label="Note" onChange={ev => setPayEdit(e.id, { note: ev.target.value })} />
+                  <button className="btn btn-ghost btn-sm" onClick={() => setPayEdit(e.id, { removed: !e.removed })}>{e.removed ? 'Keep' : 'Remove'}</button>
+                  {!e.removed && e.date && e.date.slice(0, 7) !== filterMonth && (
+                    <div className="pay-edit-move">Moves to {fmtMonth(e.date.slice(0, 7))}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+            <div className="panel-foot" style={{ justifyContent: 'space-between' }}>
+              <button className="btn btn-ghost btn-sm danger-text" onClick={() => markUnpaid(bill)}>Mark unpaid</button>
+              <span style={{ display: 'flex', gap: 8 }}>
+                <button className="btn btn-ghost btn-sm" onClick={() => setEditPaysBillId(null)}>Cancel</button>
+                <button className="btn btn-primary btn-sm" onClick={() => saveEditPayments(bill)}>Save changes</button>
+              </span>
+            </div>
+          </div>
+        )}
+
         {editing && (
           <div className="row-panel">
             <div className="row-panel-title">Edit · {bill.name}</div>
@@ -460,6 +719,136 @@ export default function BillsView({
             </div>
           </div>
         )}
+
+        {!nested && addingFor === nameKey(bill) && addForPanel(billAccount(bill))}
+      </React.Fragment>
+    );
+  };
+
+  // Inline form: another bill under an existing name
+  const addForPanel = (name) => (
+    <div className="row-panel">
+      <div className="row-panel-title">Add bill · {name}</div>
+      <div className="row-panel-sub">A separate bill under {name}, with its own total and payments.</div>
+      {formFields(addForm, setAddForm, true)}
+      <div className="panel-foot">
+        <button className="btn btn-ghost btn-sm" onClick={() => setAddingFor(null)}>Cancel</button>
+        <button className="btn btn-primary btn-sm" onClick={saveAdd}>Add bill</button>
+      </div>
+    </div>
+  );
+
+  // A name holding several bills: one summary row, its bills listed under it
+  const renderGroup = (g) => {
+    if (isPlain(g)) return renderRow(g.items[0]);
+    const t = g.items.reduce((x, b) => x + (Number(b.amount) || 0), 0);
+    const p = g.items.reduce((x, b) => x + Math.min(paidFor(b.id), Number(b.amount) || 0), 0);
+    const due = Math.max(0, round2(t - p));
+    const done = groupSettled(g);
+    const open = !collapsedNames.includes(g.key);
+    const paying = groupPaying === g.key;
+    const cats = [...new Set(g.items.map(b => normalizeBillCategory(b.category)))];
+    const lasts = g.items.map(b => lastPaymentFor(b.id)).filter(Boolean)
+      .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.recordedAt || '').localeCompare(b.recordedAt || ''));
+    const last = lasts[lasts.length - 1];
+    const rowPct = t > 0 ? Math.min(100, (p / t) * 100) : 0;
+    const preview = paying && Number(payForm.amount) > 0 && Number(payForm.amount) <= due + 0.001 ? allocate(g, Number(payForm.amount)) : [];
+
+    return (
+      <React.Fragment key={`name-${g.key}`}>
+        <div
+          className={['bill-row', 'group-row', done && 'settled', (paying || addingFor === g.key) && 'open', dragOverBillId === `name:${g.key}` && `drop-${dropMode}`, dragGroupKey === g.key && 'dragging'].filter(Boolean).join(' ')}
+          draggable={canDrag}
+          onDragStart={e => { setDragGroupKey(g.key); setDragBillId(null); e.dataTransfer.effectAllowed = 'move'; }}
+          onDragEnd={resetDrag}
+          onDragOver={e => dragOverName(e, g)}
+          onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget) && dragOverBillId === `name:${g.key}`) { setDragOverBillId(null); setDropMode(null); } }}
+          onDrop={handleDrop}
+          data-drop-label={dragOverBillId === `name:${g.key}` && dropMode === 'nest' ? `Put under ${g.name}` : undefined}
+        >
+          <button className="group-toggle" onClick={() => toggleName(g.key)} aria-expanded={open} aria-label={open ? `Hide ${g.name}'s bills` : `Show ${g.name}'s bills`}>
+            <span className="chevron" style={{ transform: open ? 'rotate(90deg)' : 'none' }}>▶</span>
+          </button>
+
+          <div style={{ minWidth: 0 }}>
+            <div className="bill-name" title={g.name}>{g.name}<span className="count-chip">{g.items.length} bills</span></div>
+            <div className="bill-meta">
+              <span className="chip">{cats.length === 1 ? billCategoryLabel(cats[0]) : 'Mixed'}</span>
+              {last && <span className="last-paid">Last paid {money(last.amount)} · {fmtDate(last.date)}</span>}
+            </div>
+          </div>
+
+          <div className="bill-amounts">
+            <div className="bill-total">{money(t)}</div>
+            <div className="bill-split">
+              <span className={due > 0 ? 'p' : 'z'}>Pending {money(due)}</span>
+              <span className="sep">|</span>
+              <span className={p > 0 ? 'd' : 'z'}>Paid {money(p)}</span>
+            </div>
+            {onViewLogs && <button className="logs-link" onClick={() => onViewLogs(null, g.name)}>Logs ›</button>}
+          </div>
+
+          <div className="bill-actions">
+            {done ? (
+              <span className="paid-badge">✓ Paid</span>
+            ) : isCurrentMonth ? (
+              <>
+                <button className="pay-btn" onClick={() => payGroupFull(g)} title={`Record ${money(due)} paid today across ${g.name}'s bills`}>Pay all</button>
+                <button className={`partial-btn${paying ? ' on' : ''}`} onClick={() => (paying ? setGroupPaying(null) : openGroupPay(g))} aria-expanded={paying}>Partial</button>
+              </>
+            ) : (
+              <span className="paid-badge" style={{ color: 'var(--text-light)', background: 'var(--border-light)' }}>{p > 0 ? 'Partial' : 'Unpaid'}</span>
+            )}
+            {isCurrentMonth && (
+              <RowMenu items={[
+                { label: 'Add bill under this name', onClick: () => openAddFor(g.name, g.items[0]) },
+                { label: 'Rename', onClick: () => renameName(g) },
+              ]} />
+            )}
+          </div>
+
+          {t > 0 && <div className="bill-bar" aria-hidden="true"><span style={{ width: `${rowPct}%` }} /></div>}
+        </div>
+
+        {paying && (
+          <div className="row-panel">
+            <div className="row-panel-title">Partial payment · {g.name}</div>
+            <div className="row-panel-sub">Pay any amount up to {money(due)}. It goes to {g.name}'s unpaid bills oldest first, and each part is saved to Logs with this date.</div>
+            <div className="pay-fields">
+              <div>
+                <div className="field-label">Amount paid (AED)</div>
+                <input
+                  autoFocus className="form-input" type="number" min="0" max={due} step="any" value={payForm.amount}
+                  placeholder={`Up to ${money(due)}`}
+                  onChange={e => setPayForm({ ...payForm, amount: e.target.value })}
+                  onKeyDown={e => { if (e.key === 'Enter') saveGroupPay(g); if (e.key === 'Escape') setGroupPaying(null); }}
+                />
+              </div>
+              <div>
+                <div className="field-label">Date paid</div>
+                <input className="form-input" type="date" value={payForm.date} onChange={e => setPayForm({ ...payForm, date: e.target.value })} />
+              </div>
+              <div>
+                <div className="field-label">Note</div>
+                <input className="form-input" value={payForm.note} onChange={e => setPayForm({ ...payForm, note: e.target.value })} placeholder="Cash, bank transfer…" onKeyDown={e => { if (e.key === 'Enter') saveGroupPay(g); }} />
+              </div>
+            </div>
+            {preview.length > 0 && (
+              <div className="split-preview">
+                {preview.map(x => (
+                  <div key={x.bill.id}><span>{x.bill.name}</span><b>{money(x.amount)}</b><em>{x.kind === 'full' ? 'settles it' : `${money(Math.max(0, (Number(x.bill.amount) || 0) - paidFor(x.bill.id) - x.amount))} left`}</em></div>
+                ))}
+              </div>
+            )}
+            <div className="panel-foot">
+              <button className="btn btn-ghost btn-sm" onClick={() => setGroupPaying(null)}>Cancel</button>
+              <button className="btn btn-primary btn-sm" onClick={() => saveGroupPay(g)} disabled={!(Number(payForm.amount) > 0)}>Save payment</button>
+            </div>
+          </div>
+        )}
+
+        {open && <div className="group-items">{g.items.map(b => renderRow(b, true))}</div>}
+        {addingFor === g.key && addForPanel(g.name)}
       </React.Fragment>
     );
   };
@@ -484,6 +873,24 @@ export default function BillsView({
           {isCurrentMonth && <button className="btn btn-primary btn-md" onClick={openAdd}><Icon name="plus" size={14} /> Add bill</button>}
         </div>
       </div>
+
+      {nestNotice && (
+        <div className="history-banner" role="status">
+          {nestNotice.name
+            ? <>{nestNotice.label} now under {nestNotice.name}. Payments and logs are unchanged.</>
+            : <>{nestNotice.label} is now on its own. Payments and logs are unchanged.</>}
+          <button onClick={undoNest}>Undo</button>
+          <button onClick={() => setNestNotice(null)} aria-label="Dismiss" style={{ marginLeft: 0, textDecoration: 'none' }}>×</button>
+        </div>
+      )}
+
+      {movedNotice && (
+        <div className="history-banner" role="status">
+          “{movedNotice.name}” is now a one-time bill for {fmtMonth(movedNotice.month)}, so it's listed under that month.
+          <button onClick={() => { setFilterMonth(movedNotice.month); setMovedNotice(null); }}>Go to {fmtMonth(movedNotice.month)}</button>
+          <button onClick={() => setMovedNotice(null)} aria-label="Dismiss" style={{ marginLeft: 0, textDecoration: 'none' }}>×</button>
+        </div>
+      )}
 
       {!isCurrentMonth && (
         <div className="history-banner">
@@ -553,20 +960,24 @@ export default function BillsView({
         <div className="empty-note" style={{ padding: '24px 2px' }}>No bills match these filters for {fmtMonth(filterMonth)}.</div>
       ) : (
         <>
-          {toPay.length > 0 ? toPay.map(renderRow) : (
+          {toPayGroups.length > 0 ? toPayGroups.map(renderGroup) : (
             <div className="empty-note" style={{ paddingBottom: 10 }}>Everything here is paid for {fmtMonth(filterMonth)}.</div>
           )}
-          {settled.length > 0 && (
+          {settledGroups.length > 0 && (
             <>
               <button className="paid-toggle" onClick={() => setShowPaid(!showPaid)} aria-expanded={showPaid}>
                 <span className="chevron" style={{ transform: showPaid ? 'rotate(90deg)' : 'none' }}>▶</span>
-                Paid · {settled.length} · {money(settled.reduce((s, b) => s + (Number(b.amount) || 0), 0))}
+                Paid · {settledGroups.length} · {money(settledGroups.reduce((s, g) => s + g.items.reduce((x, b) => x + (Number(b.amount) || 0), 0), 0))}
               </button>
-              {showPaid && settled.map(renderRow)}
+              {showPaid && settledGroups.map(renderGroup)}
             </>
           )}
-          {!canDrag && isCurrentMonth && sorted.length > 1 && (
-            <div className="hint">Switch sort to "Normal order" to drag bills into your own order.</div>
+          {isCurrentMonth && sorted.length > 1 && (
+            <div className="hint">
+              {canDrag
+                ? 'Drag a bill by its edge to reorder, or onto another bill to put it under that name.'
+                : 'Drag a bill onto another to put it under that name. Switch sort to "Normal order" to reorder.'}
+            </div>
           )}
         </>
       )}

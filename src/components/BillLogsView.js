@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import RecurIcon from './RecurIcon';
-import { currentYM, fmtMonth, fmtDate, normalizeBillCategory, billLogsFor, BILL_GROUPS, billCategoryLabel } from '../utils/helpers';
+import { currentYM, fmtMonth, fmtDate, normalizeBillCategory, billLogsFor, BILL_GROUPS, billCategoryLabel, billAccount, billDisplayName } from '../utils/helpers';
 
 // Logs (formerly Bill Logs) — every payment ever recorded on a bill.
 //
@@ -48,13 +48,16 @@ export default function BillLogsView({
   bills = [],
   billPaymentLogs = {},
   focusBillId = null,
+  initialSearch = '',
   onFocusBillChange,
   onDeleteLog,
   onBack,
 }) {
   const [mode, setMode] = usePref('bill_logs_mode', 'bill'); // 'bill' | 'timeline'
   const [filterMonth, setFilterMonth] = useState(currentYM());
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialSearch);
+  // Arriving from a name's "Logs ›" on Accounts filters to that name
+  useEffect(() => { setSearch(initialSearch || ''); }, [initialSearch]);
   const [groupFilter, setGroupFilter] = usePref('bill_logs_group', 'All');
   const [typeFilter, setTypeFilter] = usePref('bill_logs_type', 'all');
   const [sortBy, setSortBy] = usePref('bill_logs_sort', 'normal');
@@ -89,7 +92,7 @@ export default function BillLogsView({
   const countInScope = (billId) => logsByMonth(billId).reduce((s, m) => s + m.entries.length, 0);
 
   const matches = (b) => {
-    if (search.trim() && !(b.name || '').toLowerCase().includes(search.trim().toLowerCase())) return false;
+    if (search.trim() && !`${b.name || ''} ${billAccount(b)}`.toLowerCase().includes(search.trim().toLowerCase())) return false;
     if (groupFilter !== 'All' && normalizeBillCategory(b.category) !== groupFilter) return false;
     if (typeFilter !== 'all' && (typeFilter === 'one-time') !== isOneTime(b)) return false;
     return true;
@@ -114,7 +117,7 @@ export default function BillLogsView({
   };
 
   const confirmDelete = (bill, month, entry) => {
-    if (window.confirm(`Delete the ${money(entry.amount)} payment for "${bill.name}" on ${fmtDate(entry.date)}? Paid and pending for ${fmtMonth(month)} will be recalculated.`)) {
+    if (window.confirm(`Delete the ${money(entry.amount)} payment for "${billDisplayName(bill)}" on ${fmtDate(entry.date)}? Paid and pending for ${fmtMonth(month)} will be recalculated.`)) {
       onDeleteLog(month, bill.id, entry.id);
     }
   };
@@ -227,7 +230,7 @@ export default function BillLogsView({
                 <button className="log-bill-head" onClick={() => toggle(bill.id)} aria-expanded={expanded}>
                   <span className="chevron" style={{ transform: expanded ? 'rotate(90deg)' : 'none' }}>▶</span>
                   <span style={{ minWidth: 0 }}>
-                    <span className="bill-name" style={{ display: 'block' }}>{bill.name}{!isOneTime(bill) && <RecurIcon />}</span>
+                    <span className="bill-name" style={{ display: 'block' }}>{billDisplayName(bill)}{!isOneTime(bill) && <RecurIcon />}</span>
                     <span className="bill-meta">
                       <span className="chip">{billCategoryLabel(normalizeBillCategory(bill.category))}</span>
                       <span>{count} payment{count === 1 ? '' : 's'}</span>
@@ -320,7 +323,7 @@ export default function BillLogsView({
                 <div key={e.id} className="tl-row">
                   <div style={{ minWidth: 0 }}>
                     <button className="tl-name" onClick={() => { setExpandedIds(prev => (prev.includes(e.bill.id) ? prev : [...prev, e.bill.id])); if (onFocusBillChange) onFocusBillChange(e.bill.id); setMode('bill'); }}>
-                      {e.bill.name}
+                      {billDisplayName(e.bill)}
                     </button>
                     <div className="bill-meta">
                       <span className={`kind ${kindOf(e.kind).cls}`}>{kindOf(e.kind).label}</span>

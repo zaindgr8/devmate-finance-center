@@ -278,7 +278,7 @@ async function listBills(db, args) {
       const paid = round2(entries.reduce((s, e) => s + num(e.amount), 0));
       const total = num(b.amount);
       return {
-        id: b.id, name: b.name, total, paid, pending: Math.max(0, round2(total - paid)),
+        id: b.id, person: String(b.account || b.name || '').trim(), name: b.name, total, paid, pending: Math.max(0, round2(total - paid)),
         type: b.type === 'one-time' ? 'one-time' : 'monthly', category: normalizeBillCategory(b.category),
         status: paid >= total && total > 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid',
         payments: entries.map((e) => ({ date: e.date, amount: num(e.amount), note: e.note || undefined })),
@@ -774,7 +774,9 @@ async function addBill(db, args) {
   const bills = await getSetting(db, 'misc_bills', []);
   const list = Array.isArray(bills) ? bills : [];
   const type = args.type === 'one-time' ? 'one-time' : 'monthly';
+  const person = String(args.person || '').trim();
   const bill = {
+    ...(person ? { account: person } : {}),
     name,
     amount,
     type,
@@ -785,7 +787,7 @@ async function addBill(db, args) {
     created_at: new Date().toISOString(),
   };
   await setSetting(db, 'misc_bills', [bill, ...list]);
-  return { created: { id: bill.id, name, amount, type, month: type === 'one-time' ? bill.month : undefined } };
+  return { created: { id: bill.id, person: person || name, name, amount, type, month: type === 'one-time' ? bill.month : undefined } };
 }
 
 async function updateBill(db, args) {
@@ -794,6 +796,7 @@ async function updateBill(db, args) {
   const bill = pickOne(list, args, 'bill_id', 'name', 'Bill');
   const patch = {};
   if (args.new_name != null) patch.name = String(args.new_name).trim();
+  if (args.person != null) patch.account = String(args.person).trim();
   if (args.amount != null) patch.amount = num(args.amount);
   if (args.type != null) patch.type = args.type === 'one-time' ? 'one-time' : 'monthly';
   if (args.category != null) patch.category = normalizeBillCategory(args.category);
@@ -979,8 +982,8 @@ const TOOLS = [
   { name: 'delete_salary', description: 'Delete a salary record. Needs confirmation.', write: true, parameters: obj({ salary_id: S(''), confirm: CONFIRM }, ['salary_id']), run: deleteSalary },
 
   // bills
-  { name: 'add_bill', description: 'Add a bill (rent, internet, a loan, a person to pay...) on the Payments page.', write: true, parameters: obj({ name: S(''), amount: N('Amount in AED'), type: S('monthly (default) or one-time'), category: S(BILL_GROUPS4.join(', ')), month: S('YYYY-MM, for one-time bills') }, ['name', 'amount']), run: addBill },
-  { name: 'update_bill', description: 'Edit or rename a bill by id or name. Payment logs stay attached after a rename.', write: true, parameters: obj({ bill_id: S(''), name: S('Current name'), new_name: S(''), amount: N(''), type: S('monthly or one-time'), category: S(BILL_GROUPS4.join(', ')), month: S('YYYY-MM') }), run: updateBill },
+  { name: 'add_bill', description: 'Add a bill on the Accounts page. Several bills can sit under one person: pass person (e.g. Mobeen B) and name for what the bill is (e.g. Laptop loan).', write: true, parameters: obj({ person: S('Person or account the bill is under (optional)'), name: S('What the bill is, or the person name if it is their only bill'), amount: N('Amount in AED'), type: S('monthly (default) or one-time'), category: S(BILL_GROUPS4.join(', ')), month: S('YYYY-MM, for one-time bills') }, ['name', 'amount']), run: addBill },
+  { name: 'update_bill', description: 'Edit or rename a bill by id or name. Payment logs stay attached after a rename.', write: true, parameters: obj({ bill_id: S(''), name: S('Current name'), new_name: S(''), person: S('Move the bill under this person/account'), amount: N(''), type: S('monthly or one-time'), category: S(BILL_GROUPS4.join(', ')), month: S('YYYY-MM') }), run: updateBill },
   { name: 'pay_bill', description: 'Record a payment on a bill for a month (default current). It is saved as a log entry in Bill Logs. Without amount, pays the pending balance in full. undo_last removes the last payment instead.', write: true, parameters: obj({ bill_id: S(''), name: S('Bill name'), amount: N('Amount paid now, in AED'), date: S('YYYY-MM-DD, default today'), note: S('e.g. cash, bank transfer'), month: S('YYYY-MM'), undo_last: { type: 'BOOLEAN', description: 'Remove the last payment instead of adding one' } }), run: payBill },
   { name: 'delete_bill', description: 'Delete a bill. Needs confirmation.', write: true, parameters: obj({ bill_id: S(''), name: S(''), confirm: CONFIRM }), run: deleteBill },
 

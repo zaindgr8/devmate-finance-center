@@ -522,6 +522,13 @@ export const BILL_GROUPS = ['All', ...BILL_CATEGORIES];
 export const BILL_CATEGORY_LABELS = { Company: 'Business', Dues: 'Loan & Dues' };
 export const billCategoryLabel = (c) => BILL_CATEGORY_LABELS[c] || c;
 
+// A bill can sit under a person/account name, so one name can hold several
+// bills. Older bills have no account: the bill's own name is its account.
+export const billAccount = (b) => String((b && (b.account || b.name)) || '').trim();
+export const sameText = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+// "Mobeen B · Laptop loan" when the bill sits under a different name
+export const billDisplayName = (b) => (b && b.account && !sameText(b.account, b.name) ? `${b.account.trim()} · ${b.name}` : (b ? b.name : ''));
+
 export function normalizeBillCategory(cat) {
   if (cat === 'Company' || cat === 'Business') return 'Company';
   if (cat === 'House') return 'House';
@@ -548,6 +555,58 @@ export function billLogsFor(billPaymentLogs = {}, month, billId) {
 
 export function billPaidFromLogs(billPaymentLogs = {}, month, billId) {
   return sumBillLogs(billLogsFor(billPaymentLogs, month, billId));
+}
+
+// After payments are edited or moved, relabel them in date order: the one that
+// brings the month up to the bill total is 'full', earlier ones 'partial'.
+// Opening balances ('payment') keep their label.
+export function relabelBillLogKinds(entries = [], total = 0) {
+  let running = 0;
+  return [...entries]
+    .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.recordedAt || '').localeCompare(b.recordedAt || ''))
+    .map((e) => {
+      running += Number(e.amount) || 0;
+      if (e.kind === 'payment') return e;
+      return { ...e, kind: total > 0 && running >= total - 0.001 ? 'full' : 'partial' };
+    });
+}
+
+// Apply edits to one bill's payments for a month and return new logs (pure).
+// Each edit is { id, amount, date, note } or { id, removed: true }. A payment
+// whose new date is in another month moves to that month's logs.
+export function applyBillPaymentEdits(billPaymentLogs = {}, month, billId, edits = [], billTotal = 0) {
+  const next = JSON.parse(JSON.stringify(billPaymentLogs || {}));
+  const original = (next[month] || {})[billId] || [];
+  const touched = new Set([month]);
+  const keep = [];
+  original.forEach((entry) => {
+    const ed = edits.find((x) => x.id === entry.id);
+    if (!ed) { keep.push(entry); return; }
+    if (ed.removed) return;
+    const updated = {
+      ...entry,
+      amount: Number(ed.amount) || 0,
+      date: ed.date || entry.date,
+      note: ed.note != null ? ed.note : entry.note,
+      editedAt: new Date().toISOString(),
+    };
+    const target = (updated.date || month).slice(0, 7);
+    if (target === month) keep.push(updated);
+    else {
+      next[target] = next[target] || {};
+      next[target][billId] = [...(next[target][billId] || []), updated];
+      touched.add(target);
+    }
+  });
+  next[month] = next[month] || {};
+  next[month][billId] = keep;
+  touched.forEach((m) => {
+    const list = (next[m] || {})[billId] || [];
+    if (list.length) next[m][billId] = relabelBillLogKinds(list, Number(billTotal) || 0);
+    else if (next[m]) delete next[m][billId];
+    if (next[m] && !Object.keys(next[m]).length) delete next[m];
+  });
+  return { logs: next, movedTo: [...touched].filter((m) => m !== month) };
 }
 
 // Derive the old { "YYYY-MM": { billId: paidTotal } } shape from logs, so
